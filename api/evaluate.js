@@ -17,6 +17,22 @@
 // in and to read/write the usage-cap counters below; it can't touch the
 // Gemini API key or anything else.
 
+// ---------------------------------------------------------------------
+// EXPERIMENT BUILD — branch papereval-app-v1.5-Cost_Experiment
+// Based on the live commit f19f397 (papereval-app-v1.6-stable). Changes, all
+// measured on the test links before being ported here:
+//   - model gemini-3.8-flash (same price as 3.6), thinking level "low"
+//   - CE-2 Own-Page Rule: each question graded by ONE call (the page sends
+//     ownedPages / lookaheadPages; without them nothing changes)
+//   - CE-3 Short Answer When Right: correct questions get only the final answer
+//   - CE-4 Light Question Paper: question-paper pages at medium image detail
+//     (falls back to normal detail if Google refuses the setting)
+//   - CE-1b (4 pages per call) and CE-5 (first call alone) live in public/index.html
+//   - the usage cap now counts PAPERS, not page-group calls (see evalStart)
+//   - cap cost accounting switches to the 1 Jan 2027 Flash price automatically
+// To go back to the live behaviour, restore api/evaluate.js from f19f397.
+// ---------------------------------------------------------------------
+
 // firebase-admin ^14.x ships the MODULAR API — there is no "admin.apps",
 // "admin.auth()", "admin.firestore()" or "admin.credential.cert()"
 // namespace object at all (that's the old v9-v11 shape this file was
@@ -34,8 +50,11 @@ export const config = {
   }
 };
 
-const GEMINI_MODEL = 'gemini-3.6-flash';
-const GEMINI_URL = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
+const GEMINI_MODEL = 'gemini-3.8-flash';
+// apiVersion is 'v1beta' for every call; 'v1alpha' is only tried once if Google refuses the
+// image-detail setting on v1beta (CE-4, see the handler below).
+const geminiUrl = (apiVersion = 'v1beta') =>
+  `https://generativelanguage.googleapis.com/${apiVersion}/models/${GEMINI_MODEL}:generateContent`;
 
 /* =====================================================================
  * COST-SAFETY CAPS (server-side, real money protection)
@@ -47,15 +66,23 @@ const GEMINI_URL = `https://generativelanguage.googleapis.com/v1beta/models/${GE
  *                 grading from the same network — anonymous users, or
  *                 someone cycling through fresh Google accounts, both
  *                 land on the same IP bucket)
- * Pricing is Google's official gemini-3.6-flash rate (input $0.75 / 1M
+ * Pricing is Google's official gemini-3.8-flash rate (input $0.75 / 1M
  * tokens, output incl. thinking $3.75 / 1M tokens, valid through Dec 31
- * 2026 — https://ai.google.dev/gemini-api/docs/pricing) converted at a
+ * 2026; from 1 Jan 2027 the standard rate is double: $1.50 / $7.50 —
+ * https://ai.google.dev/gemini-api/docs/pricing) converted at a
  * deliberately rounded ₹100/USD so real rupee spend stays UNDER the
- * cap, not over it, as the exchange rate drifts.
+ * cap, not over it, as the exchange rate drifts. The switch to the 2027
+ * rate happens by itself at 00:00 UTC on 1 Jan 2027.
  * ===================================================================== */
 const INR_PER_USD = 100; // rounded up on purpose — see note above
-const INPUT_PAISE_PER_MILLION_TOKENS = 0.75 * INR_PER_USD * 100;   // 7500
-const OUTPUT_PAISE_PER_MILLION_TOKENS = 3.75 * INR_PER_USD * 100;  // 37500 (covers thinking tokens too)
+const PRICE_CHANGE_AT_MS = Date.UTC(2027, 0, 1);
+function paiseRatesPerMillion(nowMs = Date.now()) {
+  const factor = nowMs >= PRICE_CHANGE_AT_MS ? 2 : 1;
+  return {
+    input: 0.75 * factor * INR_PER_USD * 100,   // 7500 now, 15000 from 1 Jan 2027
+    output: 3.75 * factor * INR_PER_USD * 100   // 37500 now, 75000 from 1 Jan 2027 (covers thinking tokens too)
+  };
+}
 
 const USER_MONTHLY_CAP = { count: 5, paise: 4000 };   // ₹40
 const IP_MONTHLY_CAP = { count: 15, paise: 15000 };    // ₹150
@@ -65,9 +92,8 @@ const CAP_MESSAGE = 'Total trials/tokens over for this month. Connect - +91 861 
 function costPaiseForTokens(promptTokenCount, totalTokenCount) {
   const input = promptTokenCount || 0;
   const output = Math.max(0, (totalTokenCount || 0) - input); // candidates + thinking, bundled
-  return Math.round(
-    (input * INPUT_PAISE_PER_MILLION_TOKENS + output * OUTPUT_PAISE_PER_MILLION_TOKENS) / 1_000_000
-  );
+  const rate = paiseRatesPerMillion();
+  return Math.round((input * rate.input + output * rate.output) / 1_000_000);
 }
 
 function monthKey(d = new Date()) {
@@ -130,7 +156,11 @@ async function verifyUidFromRequest(req) {
 // Reads this month's counters for a user and/or an IP and reports whether
 // either cap is already exceeded, BEFORE any Gemini call is made (so a
 // capped request never costs anything).
-async function checkQuota(uid, ip) {
+// isEvalStart: true for the FIRST call of an evaluation (and for any caller that does not say
+// otherwise). The "5 evaluations" / "15 evaluations" limits are only checked and counted there, so
+// one paper graded in several page-group calls counts as ONE. The rupee limits are checked on
+// every call, so the real-money protection is unchanged.
+async function checkQuota(uid, ip, isEvalStart = true) {
   if (!ensureAdminInitialized()) return { blocked: false }; // admin not configured — caps disabled
   // Same "never block grading over a caps-check hiccup" philosophy as
   // ensureAdminInitialized()/recordUsage() below — this was previously the
@@ -150,12 +180,12 @@ async function checkQuota(uid, ip) {
 
     if (uidSnap) {
       const d = uidSnap.data() || {};
-      if ((d.count || 0) >= USER_MONTHLY_CAP.count || (d.paise || 0) >= USER_MONTHLY_CAP.paise) {
+      if ((isEvalStart && (d.count || 0) >= USER_MONTHLY_CAP.count) || (d.paise || 0) >= USER_MONTHLY_CAP.paise) {
         return { blocked: true, message: CAP_MESSAGE };
       }
     }
     const ipData = ipSnap.data() || {};
-    if ((ipData.count || 0) >= IP_MONTHLY_CAP.count || (ipData.paise || 0) >= IP_MONTHLY_CAP.paise) {
+    if ((isEvalStart && (ipData.count || 0) >= IP_MONTHLY_CAP.count) || (ipData.paise || 0) >= IP_MONTHLY_CAP.paise) {
       return { blocked: true, message: CAP_MESSAGE };
     }
     return { blocked: false };
@@ -169,12 +199,13 @@ async function checkQuota(uid, ip) {
 // grading ultimately succeeded — a failed-after-retry call still burned
 // two real Gemini requests. Best-effort: a Firestore error here never
 // blocks the response the user is waiting on.
-async function recordUsage(uid, ip, paise) {
+async function recordUsage(uid, ip, paise, isEvalStart = true) {
   if (!ensureAdminInitialized() || paise <= 0) return;
   try {
     const db = getFirestore();
     const mk = monthKey();
-    const inc = { count: FieldValue.increment(1), paise: FieldValue.increment(paise) };
+    const inc = { paise: FieldValue.increment(paise) };
+    if (isEvalStart) inc.count = FieldValue.increment(1); // one paper = one count, however many calls it took
     const writes = [db.collection('ipUsage').doc(`${ip}_${mk}`).set(inc, { merge: true })];
     if (uid) writes.push(db.collection('usage').doc(`${uid}_${mk}`).set(inc, { merge: true }));
     await Promise.all(writes);
@@ -375,8 +406,8 @@ function salvagePartialQuestions(text) {
 // cost of THIS call (from Gemini's own usageMetadata) whenever Gemini
 // actually ran, even if grading ultimately failed — a looping/unparseable
 // response still burned real tokens and must still be counted.
-async function gradeOnce(requestBody, apiKey, shownPageNumbers) {
-  const geminiRes = await fetch(`${GEMINI_URL}?key=${apiKey}`, {
+async function gradeOnce(requestBody, apiKey, shownPageNumbers, apiVersion = 'v1beta') {
+  const geminiRes = await fetch(`${geminiUrl(apiVersion)}?key=${apiKey}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(requestBody)
@@ -391,6 +422,7 @@ async function gradeOnce(requestBody, apiKey, shownPageNumbers) {
   const geminiJson = await geminiRes.json();
   const usage = geminiJson?.usageMetadata || {};
   const paise = costPaiseForTokens(usage.promptTokenCount, usage.totalTokenCount);
+  console.log(`Batch [pages ${shownPageNumbers}] ${GEMINI_MODEL}: ${usage.promptTokenCount || 0} in (${usage.cachedContentTokenCount || 0} cached) / ${Math.max(0, (usage.totalTokenCount || 0) - (usage.promptTokenCount || 0))} out incl. thinking, ${paise} paise`);
   const textPart = geminiJson?.candidates?.[0]?.content?.parts?.[0]?.text;
 
   if (!textPart) {
@@ -412,6 +444,40 @@ async function gradeOnce(requestBody, apiKey, shownPageNumbers) {
   }
 }
 
+/* ---------------------------------------------------------------------
+ * EXPERIMENT SWITCHES (ported from the test endpoint, always on in this build)
+ * ------------------------------------------------------------------- */
+
+// CE-2 "Own-Page Rule": every page is "owned" by exactly one call, so each question is graded once
+// instead of in every overlapping window. lookaheads = the page(s) shown only so a question that
+// started on an owned page can be seen finishing (empty = this call owns every page it shows).
+function ownershipNote(owned, lookaheads) {
+  if (!lookaheads || lookaheads.length === 0) {
+    return ` PAGE OWNERSHIP — you own ALL of the page(s) shown in this call (${owned.join(', ')}); any call before this one covers the pages that come earlier. Grade every question that starts on these pages.`;
+  }
+  if (lookaheads.length === 1) {
+    const z = lookaheads[0];
+    return ` PAGE OWNERSHIP — to avoid grading the same question twice in overlapping calls, you OWN page(s) ${owned.join(', ')} only. Include a question ONLY if it STARTS on one of your owned pages (its number/label or its first line of working is on an owned page). Page ${z} is shown ONLY as a look-ahead, so you can see how a question that started on your last owned page finishes — NEVER include a question that starts on page ${z}; another call grades it. Working at the very top of your first owned page that continues a question from an earlier page you cannot see still follows the skip rule above.`;
+  }
+  const zs = lookaheads.join(', ');
+  return ` PAGE OWNERSHIP — to avoid grading the same question twice in overlapping calls, you OWN page(s) ${owned.join(', ')} only. Include a question ONLY if it STARTS on one of your owned pages (its number/label or its first line of working is on an owned page). Pages ${zs} are shown ONLY as look-ahead, so you can see how a question that started on your owned pages finishes (a question can run over two or three pages) — NEVER include a question that starts on pages ${zs}; another call grades it. Working at the very top of your first owned page that continues a question from an earlier page you cannot see still follows the skip rule above.`;
+}
+
+// CE-3 "Short Answer When Right": a correct question only needs its final answer.
+const SHORT_NOTE = ' SHORT SOLUTIONS FOR CORRECT ANSWERS — this OVERRIDES rule 8 and the schema description of "correctSolution", for questions with status "correct" ONLY: set "correctSolution" to a SINGLE item containing just the final answer (for example "$x = 3$"), not the full worked solution. For "wrong", "partial" and "unanswered" questions, "correctSolution" must still be the COMPLETE step-by-step worked solution exactly as rule 8 says.';
+const SHORT_SCHEMA_DESC = 'For "wrong", "partial" and "unanswered" questions: the COMPLETE correct solution as a sequence of steps (same style as written[]) — every step of a proper method, not just the final answer; the last item states the final answer clearly. For "correct" questions: a SINGLE item with just the final answer.';
+
+function withShortCorrectSolution(schema) {
+  const s = JSON.parse(JSON.stringify(schema));
+  try { s.properties.questions.items.properties.correctSolution.description = SHORT_SCHEMA_DESC; } catch (e) { /* schema shape changed: the prompt note still applies */ }
+  return s;
+}
+const RESPONSE_SCHEMA_SHORT = withShortCorrectSolution(RESPONSE_SCHEMA);
+
+// CE-4 "Light Question Paper": the question paper's printed pages are sent at medium image detail
+// (about half the tokens of the default). The student's handwritten pages are NOT touched.
+const MEDIUM_DETAIL = { level: 'MEDIA_RESOLUTION_MEDIUM' };
+
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
     res.status(405).json({ error: 'Method not allowed' });
@@ -429,7 +495,10 @@ export default async function handler(req, res) {
   // Authorization header); the IP cap still applies either way.
   const clientIp = getClientIp(req);
   const uid = await verifyUidFromRequest(req);
-  const quota = await checkQuota(uid, clientIp);
+  // evalStart: the page marks the FIRST call of each paper with true and every later call (and any
+  // retry) with false. A caller that sends nothing counts every call, as before.
+  const isEvalStart = (req.body || {}).evalStart !== false;
+  const quota = await checkQuota(uid, clientIp, isEvalStart);
   if (quota.blocked) {
     res.status(429).json({ error: 'CAP_EXCEEDED', message: quota.message });
     return;
@@ -453,13 +522,10 @@ export default async function handler(req, res) {
   const totalPages = answerSheetTotalPages || answerSheetPages.length;
   const shownPageNumbers = answerSheetPages.map(p => p.pageNumber).join(', ');
 
-  const parts = [{ text: SYSTEM_INSTRUCTION }];
-
-  parts.push({ text: `QUESTION PAPER (${questionPaperPages.length} page${questionPaperPages.length > 1 ? 's' : ''}), for reference — the full question paper, always shown in every call:` });
-  questionPaperPages.forEach((page, idx) => {
-    parts.push({ text: `Question paper — page ${idx + 1}:` });
-    parts.push({ inline_data: { mime_type: page.mimeType, data: page.data } });
-  });
+  // CE-2: which pages this call owns and which are look-ahead only (sent by the page; absent = off)
+  const reqBody = req.body || {};
+  const ownedPages = Array.isArray(reqBody.ownedPages) ? reqBody.ownedPages.filter(n => typeof n === 'number') : [];
+  const lookaheadPages = Array.isArray(reqBody.lookaheadPages) ? reqBody.lookaheadPages.filter(n => typeof n === 'number') : [];
 
   const shownPageNums = answerSheetPages.map(p => p.pageNumber);
   let boundaryNote = '';
@@ -470,29 +536,71 @@ export default async function handler(req, res) {
     boundaryNote += ` This includes page ${totalPages} — the very LAST page of the whole answer sheet. Nothing follows it: never skip a question on it for "possibly continuing further," even if it looks short or incomplete — grade it as-is.`;
   }
 
-  parts.push({
-    text: `ANSWER SHEET — you are being shown TRUE page(s) ${shownPageNumbers} out of ${totalPages} total pages in the full answer sheet.${boundaryNote} Remember: only grade questions fully visible within these specific pages.`
-  });
-  answerSheetPages.forEach(page => {
-    parts.push({ text: `Answer sheet — this image is TRUE page ${page.pageNumber} of ${totalPages}:` });
-    parts.push({ inline_data: { mime_type: page.mimeType, data: page.data } });
-  });
+  // The experiment notes go at the END of this text part, after everything that is identical from
+  // call to call (rules + question paper), so the repeated start of the request stays the same —
+  // this is what lets Google reuse (cache) it.
+  let switchNotes = '';
+  if (ownedPages.length > 0) switchNotes += ownershipNote(ownedPages, lookaheadPages);
+  switchNotes += SHORT_NOTE;
 
-  const requestBody = {
-    contents: [{ role: 'user', parts }],
-    generationConfig: {
-      responseMimeType: 'application/json',
-      responseSchema: RESPONSE_SCHEMA,
-      temperature: 0.1,
-      maxOutputTokens: 65536,
-      thinkingConfig: { thinkingLevel: 'low' } // gemini-3.6-flash (Gemini 3 family) uses thinkingLevel, not thinkingBudget
-    }
-  };
+  function makeRequest(mediumDetail) {
+    const parts = [{ text: SYSTEM_INSTRUCTION }];
 
-  let totalPaise = 0; // real spend across both attempts, recorded no matter how this ends
+    parts.push({ text: `QUESTION PAPER (${questionPaperPages.length} page${questionPaperPages.length > 1 ? 's' : ''}), for reference — the full question paper, always shown in every call:` });
+    questionPaperPages.forEach((page, idx) => {
+      parts.push({ text: `Question paper — page ${idx + 1}:` });
+      const img = { inline_data: { mime_type: page.mimeType, data: page.data } };
+      if (mediumDetail) img.media_resolution = MEDIUM_DETAIL;
+      parts.push(img);
+    });
+
+    parts.push({
+      text: `ANSWER SHEET — you are being shown TRUE page(s) ${shownPageNumbers} out of ${totalPages} total pages in the full answer sheet.${boundaryNote} Remember: only grade questions fully visible within these specific pages.${switchNotes}`
+    });
+    answerSheetPages.forEach(page => {
+      parts.push({ text: `Answer sheet — this image is TRUE page ${page.pageNumber} of ${totalPages}:` });
+      parts.push({ inline_data: { mime_type: page.mimeType, data: page.data } });
+    });
+
+    return {
+      contents: [{ role: 'user', parts }],
+      generationConfig: {
+        responseMimeType: 'application/json',
+        responseSchema: RESPONSE_SCHEMA_SHORT,
+        temperature: 0.1,
+        maxOutputTokens: 65536,
+        thinkingConfig: { thinkingLevel: 'low' } // gemini-3.x Flash uses thinkingLevel, not thinkingBudget
+      }
+    };
+  }
+
+  let totalPaise = 0; // real spend across every attempt, recorded no matter how this ends
   try {
-    let attempt = await gradeOnce(requestBody, apiKey, shownPageNumbers);
-    totalPaise += attempt.paise || 0;
+    let apiVersion = 'v1beta';
+    let requestBody = makeRequest(true); // CE-4: question paper at medium detail
+    const attemptOnce = async (body) => {
+      const a = await gradeOnce(body, apiKey, shownPageNumbers, apiVersion);
+      totalPaise += a.paise || 0;
+      return a;
+    };
+    // Google answers 400 "media resolution ..." when it does not accept the image-detail setting.
+    // A refused request is never billed.
+    const mediaRefused = a => !a.ok && a.status === 400 && /media.?resolution/i.test(a.errText || '');
+    let attempt = await attemptOnce(requestBody);
+
+    // CE-4 safety, step 1: some versions of Google's docs put the per-image detail setting on v1alpha.
+    if (mediaRefused(attempt)) {
+      console.warn(`Batch [pages ${shownPageNumbers}]: media_resolution refused on v1beta (${attempt.errText}) — trying v1alpha.`);
+      apiVersion = 'v1alpha';
+      attempt = await attemptOnce(requestBody);
+    }
+    // step 2: still refused → redo the call at the normal image detail, back on v1beta.
+    if (mediaRefused(attempt)) {
+      console.warn(`Batch [pages ${shownPageNumbers}]: media_resolution refused (${attempt.errText}) — redoing at normal image detail.`);
+      apiVersion = 'v1beta';
+      requestBody = makeRequest(false);
+      attempt = await attemptOnce(requestBody);
+    }
 
     if (!attempt.ok) {
       // One retry, at a HIGHER temperature (not lower). A degenerate
@@ -505,13 +613,12 @@ export default async function handler(req, res) {
         ...requestBody,
         generationConfig: { ...requestBody.generationConfig, temperature: 0.4 }
       };
-      attempt = await gradeOnce(retryBody, apiKey, shownPageNumbers);
-      totalPaise += attempt.paise || 0;
+      attempt = await attemptOnce(retryBody);
     }
 
     if (!attempt.ok) {
       console.error(`Batch [pages ${shownPageNumbers}]: failed after retry too (${attempt.status}: ${attempt.errText || 'no detail'}).`);
-      await recordUsage(uid, clientIp, totalPaise); // both attempts still cost real money even though grading failed
+      await recordUsage(uid, clientIp, totalPaise, isEvalStart); // every attempt still cost real money even though grading failed
       res.status(502).json({ error: `Could not grade page(s) ${shownPageNumbers}, even after a retry. Please try again.` });
       return;
     }
@@ -519,11 +626,11 @@ export default async function handler(req, res) {
     const qSummary = attempt.questions.map(q => `Q${q.questionNumber}(p${q.page},${q.status})`).join(', ') || '(none)';
     console.log(`Batch [pages ${shownPageNumbers}]: returned ${attempt.questions.length} question(s)${attempt.recovered ? ' [recovered from a broken/looping response]' : ''}: ${qSummary}`);
 
-    await recordUsage(uid, clientIp, totalPaise);
+    await recordUsage(uid, clientIp, totalPaise, isEvalStart);
     res.status(200).json({ questions: attempt.questions });
   } catch (err) {
     console.error('Evaluation error:', err);
-    await recordUsage(uid, clientIp, totalPaise);
+    await recordUsage(uid, clientIp, totalPaise, isEvalStart);
     res.status(500).json({ error: `Unexpected server error grading page(s) ${shownPageNumbers}.` });
   }
 }
