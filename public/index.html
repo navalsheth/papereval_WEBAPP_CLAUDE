@@ -1297,23 +1297,43 @@ document.getElementById('evalBtn').addEventListener('click', () => {
 document.getElementById('retryBtn').addEventListener('click', () => showScreen('screen-upload'));
 
 function buildAnswerSheetBatches(){
-  // Overlapping page-pairs so a question split across a page boundary is
-  // always fully visible together in at least one batch. E.g. pages
-  // [1,2,3,4] -> batches [1,2], [2,3], [3,4]. A single-page sheet is just
-  // one batch of one page.
+  // EXPERIMENT (CE-1b "Wider Window"): groups of 4 pages that move forward 2 pages at a time, so
+  // consecutive groups overlap by 2 pages and a question that runs over up to 3 pages is still seen
+  // whole in at least one group. 14 pages -> 6 calls instead of 13. E.g. 14 pages ->
+  // [1-4] [3-6] [5-8] [7-10] [9-12] [11-14]. A single-page sheet is just one batch of one page.
+  // (The live version used overlapping pairs: [1,2] [2,3] [3,4] ...)
   const n = answerPages.length;
   if (n <= 1) return [[1]];
   const batches = [];
-  for (let i = 1; i < n; i++) batches.push([i, i + 1]);
+  for (let s = 1; s <= n; s += 2) {
+    const w = [];
+    for (let j = s; j <= Math.min(s + 3, n); j++) w.push(j);
+    batches.push(w);
+    if (s + 3 >= n) break;
+  }
   return batches;
+}
+
+// EXPERIMENT (CE-2 "Own-Page Rule"): each page is OWNED by exactly one call, so every question is
+// graded once instead of in every overlapping group. A group owns its first 2 pages and only
+// looks ahead at the other 2 (to see a question finish); the group that contains the sheet's last
+// page owns everything it shows. The server turns this into a note in the prompt.
+function pagesOwnership(pageIndices){
+  const total = answerPages.length;
+  const last = pageIndices[pageIndices.length - 1];
+  if (pageIndices.length < 2 || last >= total) return { owned: pageIndices.slice(), lookahead: [] };
+  return { owned: pageIndices.slice(0, 2), lookahead: pageIndices.slice(2) };
 }
 
 // Grades one page-group. Never throws — always resolves to a result object —
 // so one failed/timed-out batch can't take down the whole evaluation (that
 // was the old bug: a single 504 rejected the shared Promise.all and threw
 // away every other batch's already-successful results).
-async function gradeBatch(pageIndices, questionPaperPayload){
+// opts.evalStart = true only for the FIRST call of a fresh paper: the server counts one paper per
+// evaluation (not one per page-group call) toward the monthly "evaluations" limit.
+async function gradeBatch(pageIndices, questionPaperPayload, opts){
   try{
+    const own = pagesOwnership(pageIndices);
     // Signed-in users prove who they are with their Firebase ID token, so
     // the server can enforce the per-account usage cap — anonymous
     // requests go through without one (the per-network cap still applies).
@@ -1333,7 +1353,10 @@ async function gradeBatch(pageIndices, questionPaperPayload){
           data: answerPages[pn - 1].data,
           pageNumber: pn
         })),
-        answerSheetTotalPages: answerPages.length
+        answerSheetTotalPages: answerPages.length,
+        ownedPages: own.owned,
+        lookaheadPages: own.lookahead,
+        evalStart: !!(opts && opts.evalStart)
       })
     });
 
@@ -1384,16 +1407,27 @@ async function runEvaluation(){
 
   const questionPaperPayload = questionPages.map(p => ({ mimeType: p.mimeType, data: p.data }));
 
-  const batchPromises = batches.map(pageIndices =>
-    gradeBatch(pageIndices, questionPaperPayload).then(result => {
+  const gradeAndTrack = (pageIndices, isFirst) =>
+    gradeBatch(pageIndices, questionPaperPayload, { evalStart: isFirst }).then(result => {
       completed++;
       if (totalBatches > 1) msgEl.textContent = `Grading pages — ${completed} of ${totalBatches} groups done…`;
       return result;
-    })
-  );
+    });
 
   try{
-    const results = await Promise.all(batchPromises); // gradeBatch never rejects, so this always settles
+    // EXPERIMENT (CE-5 "Reuse Cache"): the FIRST page group goes out alone and the rest start only
+    // after it has come back, so Google can reuse the repeated start of the request (grading rules +
+    // question paper) for the other calls at a fraction of the normal input price. gradeBatch never
+    // rejects, so a failed first group still lets the others run — except a cap-exceeded first group,
+    // where the other groups are not sent at all.
+    const firstResult = await gradeAndTrack(batches[0], true);
+    let results;
+    if (firstResult.capExceeded){
+      results = [firstResult];
+    } else {
+      const restResults = await Promise.all(batches.slice(1).map(pageIndices => gradeAndTrack(pageIndices, false)));
+      results = [firstResult, ...restResults];
+    }
     const successes = results.filter(r => r.ok);
     const failures = results.filter(r => !r.ok);
     const merged = mergeBatchQuestions(successes.flatMap(r => r.questions));
